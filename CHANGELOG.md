@@ -70,6 +70,11 @@ and the project follows semantic versioning where practical.
 
 ### Fixed
 
+- Attributes you add to a linked GeoPackage or GeoJSON layer survive
+  **Refresh** until written back. **Write Back** takes attributes made by
+  Geometry Nodes, and names an attribute on the wrong domain instead of
+  hiding it. See
+  [Add an attribute](docs/guide/geo-formats.md#add-an-attribute).
 - On macOS, Publish > Build Settings no longer runs `vm_stat` each time the
   sidebar redraws. The Auto memory figure updates every few seconds instead.
 - A project origin on the antimeridian keeps its BlenderGIS latitude and

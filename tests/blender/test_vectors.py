@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import struct
@@ -642,6 +643,189 @@ def test_write_back_geojson_keeps_unknown_members() -> None:
         assert data["features"][1]["geometry"] == features[1]["geometry"]
 
 
+def _set_face_strings(obj: bpy.types.Object, name: str, per_fid: dict[int, str]) -> None:
+    """A FACE STRING attribute, as a script sets one (Blender has no UI to type text in)."""
+    mesh = obj.data
+    if name not in mesh.attributes:
+        mesh.attributes.new(name, "STRING", "FACE")
+    data = mesh.attributes[name].data
+    for i, f in enumerate(_attr(mesh, "fid").tolist()):
+        if f in per_fid:
+            data[i].value = per_fid[f].encode()
+
+
+def _area_modifier(obj: bpy.types.Object, drop_fid: bool = False) -> None:
+    """Geometry Nodes storing each feature's area (Face Area summed by fid) as FACE ``area``.
+
+    ``drop_fid`` removes the ``fid`` attribute afterwards, as a node that loses
+    attributes would.
+    """
+    group = bpy.data.node_groups.new("Test Area", "GeometryNodeTree")
+    group.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    group.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    nodes, links = group.nodes, group.links
+    gin, gout = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    fid = nodes.new("GeometryNodeInputNamedAttribute")
+    fid.data_type = "INT"
+    fid.inputs["Name"].default_value = "fid"
+    area = nodes.new("GeometryNodeInputMeshFaceArea")
+    total = nodes.new("GeometryNodeAccumulateField")
+    total.data_type, total.domain = "FLOAT", "FACE"
+    store = nodes.new("GeometryNodeStoreNamedAttribute")
+    store.data_type, store.domain = "FLOAT", "FACE"
+    store.inputs["Name"].default_value = "area"
+    links.new(area.outputs["Area"], total.inputs["Value"])
+    links.new(fid.outputs["Attribute"], total.inputs["Group ID"])
+    links.new(total.outputs["Total"], store.inputs["Value"])
+    links.new(gin.outputs[0], store.inputs["Geometry"])
+    last = store.outputs[0]
+    if drop_fid:
+        remove = nodes.new("GeometryNodeRemoveAttribute")
+        remove.inputs["Name"].default_value = "fid"
+        links.new(last, remove.inputs["Geometry"])
+        last = remove.outputs[0]
+    links.new(last, gout.inputs[0])
+    obj.modifiers.new("Area", "NODES").node_group = group
+
+
+def test_write_back_geometry_nodes_attributes() -> None:
+    """An attribute made by Geometry Nodes (on the evaluated mesh) is written back by fid."""
+    _project()
+    with _tmpdir() as tmp:
+        path = vf.write_gpkg(tmp / "site.gpkg", "contexts", _gpkg_rows(vf.contexts(2)), COLUMNS)
+        _bump(path)
+        _import_gpkg(path)
+        obj = bpy.data.objects["contexts"]
+        _area_modifier(obj)  # before the drape, so the areas are flat
+        _drape_modifier(obj)
+        _set_face_strings(obj, "note", {1: "café", 2: "two", 3: "", 4: "four"})
+        vectors = _vectors()
+        assert {"area", "note"} <= set(vectors.writable_attributes(obj))
+        assert "area" not in obj.data.attributes  # only on the evaluated mesh
+        result, error = h.call_op(
+            bpy.ops.geotools.link_write_back, name=obj.name, columns="area, note"
+        )
+        assert result == {"FINISHED"}, error
+        got = vf.rows(path, "SELECT fid, area, note FROM contexts ORDER BY fid")
+        assert got == [(1, 84.0, "café"), (2, 100.0, "two"), (3, 100.0, ""), (4, 84.0, "four")], got
+
+        # Refresh now reads both from the file.
+        _bump(path)
+        _edit_gpkg_again(path)
+        links = _links()
+        links.refresh_link(obj)
+        assert obj.data.attributes["area"].domain == "FACE"
+
+        # A tree that loses fid cannot be written back.
+        obj.modifiers.clear()
+        _area_modifier(obj, drop_fid=True)
+        result, error = h.call_op(bpy.ops.geotools.link_write_back, name=obj.name, columns="note")
+        assert result == {"ERROR_REPORTED"} and "fid" in error, error
+        assert vf.rows(path, "SELECT note FROM contexts WHERE fid = 1") == [("café",)]
+
+
+def _face_values(mesh: bpy.types.Mesh, name: str) -> dict[int, object]:
+    """fid -> the attribute's value (of the feature's first face)."""
+    fid = _attr(mesh, "fid").tolist()
+    attr = mesh.attributes[name]
+    if attr.data_type == "STRING":
+        values = [d.value.decode() for d in attr.data]
+    else:
+        values = _attr(mesh, name).tolist()
+    out: dict[int, object] = {}
+    for f, v in zip(fid, values, strict=True):
+        out.setdefault(f, v)
+    return out
+
+
+class _AnyNan:
+    """Equal to any NaN float."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, float) and math.isnan(other)
+
+    def __repr__(self) -> str:
+        return "nan"
+
+
+def test_refresh_keeps_attributes_not_written_back() -> None:
+    _project()
+    with _tmpdir() as tmp:
+        path = vf.write_gpkg(tmp / "site.gpkg", "contexts", _gpkg_rows(vf.contexts(2)), COLUMNS)
+        _bump(path)
+        _import_gpkg(path)
+        obj = bpy.data.objects["contexts"]
+        _set_face_values(obj, "level", "FLOAT", {1: 12.5, 2: 13.0, 3: 14.0, 4: 15.5})
+        _set_face_values(obj, "count", "INT", {1: 3, 2: 4, 3: 5, 4: 6})
+        _set_face_values(obj, "dug", "BOOLEAN", {1: True, 2: True, 3: True, 4: True})
+        _set_face_strings(obj, "note", {1: "a", 2: "b", 3: "c", 4: "d"})
+        _set_face_values(obj, "depth", "FLOAT", {1: 42.0})  # a file column: the file wins
+        obj.data.attributes.new("height", "FLOAT", "POINT")  # not on the link's domain
+
+        _edit_gpkg(path)  # moves 2, relabels 3, deletes 4, adds 50
+        result = _links().refresh_link(obj)
+        mesh = obj.data
+        assert _face_values(mesh, "level") == {1: 12.5, 2: 13.0, 3: 14.0, 50: _AnyNan()}
+        assert _face_values(mesh, "count") == {1: 3, 2: 4, 3: 5, 50: 0}
+        assert _face_values(mesh, "dug") == {1: True, 2: True, 3: True, 50: False}
+        assert _face_values(mesh, "note") == {1: "a", 2: "b", 3: "c", 50: ""}
+        assert _face_values(mesh, "depth")[1] == 0.25
+        assert _face_values(mesh, "context")[3] == "C003-renamed"
+        assert all(mesh.attributes[n].domain == "FACE" for n in ("level", "count", "dug", "note"))
+        assert "height" not in mesh.attributes
+        assert "count, dug, level, note" in result.message, result.message
+        assert any("height" in w and "Point" in w for w in result.warnings), result.warnings
+        # fid 1 counts as changed: its depth differs from the file's.
+        assert (result.added, result.removed, result.changed) == (1, 1, 3), result
+
+        # Auto-Refresh keeps them too, and they can still be written back.
+        obj.geotools_link.auto_refresh = True
+        _bump(path)
+        _edit_gpkg_again(path)
+        _links().auto_refresh_tick()
+        assert _face_values(obj.data, "depth")[50] == 9.0
+        assert _face_values(obj.data, "level")[2] == 13.0
+        result, error = h.call_op(bpy.ops.geotools.link_write_back, name=obj.name, columns="level")
+        assert result == {"FINISHED"}, error
+        assert vf.rows(path, "SELECT fid, level FROM contexts ORDER BY fid") == [
+            (1, 12.5),
+            (2, 13.0),
+            (3, 14.0),
+            (50, None),
+        ]
+
+
+def test_write_back_names_the_domain() -> None:
+    """An attribute on another domain (Blender adds to Point by default) is named, not hidden."""
+    _project()
+    with _tmpdir() as tmp:
+        path = vf.write_geojson(tmp / "dig.geojson", vf.contexts(1))
+        _bump(path)
+        bpy.ops.geotools.import_geojson(filepath=str(path))
+        obj = bpy.data.objects["dig"]
+        bpy.context.view_layer.objects.active = obj
+        assert bpy.ops.geometry.attribute_add(name="level") == {"FINISHED"}
+        assert obj.data.attributes["level"].domain == "POINT"
+        vectors = _vectors()
+        assert "level" not in vectors.writable_attributes(obj)
+        hint = "level is on Point; polygon layers write Face attributes"
+        # In the background Write Back runs without its dialog: the same message.
+        result, error = h.call_op(bpy.ops.geotools.link_write_back, name=obj.name)
+        assert result == {"ERROR_REPORTED"} and hint in error, error
+        result, error = h.call_op(bpy.ops.geotools.link_write_back, name=obj.name, columns="level")
+        assert result == {"ERROR_REPORTED"} and hint in error, error
+
+        # With a Face attribute too, the dialog lists it and names the other.
+        _set_face_values(obj, "phase2", "INT", {1: 7})
+        names = vectors.writable_attributes(obj)
+        assert "phase2" in names and "level" not in names
+        assert vectors.write_back_choices(obj).hint == hint
+        op = type("Op", (), {"items": [], "hint": hint})()
+        assert hint in h.label_text(h.draw(vectors.GEOTOOLS_OT_link_write_back, data=op))
+
+
 # --- export ------------------------------------------------------------------------------
 
 
@@ -737,6 +921,56 @@ def test_export_draped_mesh_with_z() -> None:
         line = next(f for f in data["features"] if f["geometry"]["type"] == "LineString")
         assert line["geometry"]["coordinates"][0] == [E0, N0 - 5, 1.5]
         assert line["properties"]["context"] == "wall"
+
+
+def test_export_linked_layer_with_a_new_attribute() -> None:
+    """A linked layer with an attribute added in Blender exports to a fresh file."""
+    _project()
+    with _tmpdir() as tmp:
+        path = vf.write_gpkg(tmp / "site.gpkg", "contexts", _gpkg_rows(vf.contexts(2)), COLUMNS)
+        _bump(path)
+        _import_gpkg(path)
+        obj = bpy.data.objects["contexts"]
+        _set_face_values(obj, "level", "FLOAT", {1: 12.5, 2: 13.0, 3: 14.0, 4: 15.5})
+        _set_face_strings(obj, "note", {1: "café", 2: "b", 3: "", 4: "d"})
+        _area_modifier(obj)
+        before = path.read_bytes()
+
+        out = tmp / "fresh.gpkg"
+        result, error = h.call_op(
+            bpy.ops.geotools.export_vector,
+            filepath=str(out),
+            file_format="GPKG",
+            object_name=obj.name,
+            layer="fresh",
+        )
+        assert result == {"FINISHED"}, error
+        assert path.read_bytes() == before  # the linked file is not touched
+        rows = vf.rows(out, "SELECT fid, context, depth, level, note, area FROM fresh ORDER BY fid")
+        assert rows == [
+            (1, "C001", 0.25, 12.5, "café", 84.0),
+            (2, "C002", 0.5, 13.0, "b", 100.0),
+            (3, "C003", 0.75, 14.0, "", 100.0),
+            (4, "C004", 1.0, 15.5, "d", 84.0),
+        ], rows
+        rings = _read_gpkg_xyz(out, "fresh")
+        assert [len(r) for r in rings.values()] == [2, 1, 1, 2]  # one polygon per fid
+
+        gj = tmp / "fresh.geojson"
+        result, error = h.call_op(
+            bpy.ops.geotools.export_vector,
+            filepath=str(gj),
+            file_format="GEOJSON",
+            object_name=obj.name,
+        )
+        assert result == {"FINISHED"}, error
+        features = json.loads(gj.read_text())["features"]
+        assert [f["id"] for f in features] == [1, 2, 3, 4]
+        assert [f["geometry"]["type"] for f in features] == ["Polygon"] * 4
+        assert [len(f["geometry"]["coordinates"]) for f in features] == [2, 1, 1, 2]
+        got = [(f["properties"]["level"], f["properties"]["note"]) for f in features]
+        assert got == [(12.5, "café"), (13.0, "b"), (14.0, ""), (15.5, "d")]
+        assert [f["properties"]["area"] for f in features] == [84.0, 100.0, 100.0, 84.0]
 
 
 # --- panel -------------------------------------------------------------------------------
