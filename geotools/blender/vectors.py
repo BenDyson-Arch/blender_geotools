@@ -5,6 +5,9 @@ polygons, ``<layer>.lines`` and ``<layer>.points`` when a layer mixes kinds),
 in the project frame, with the feature attributes on the matching domain
 (FACE, EDGE, POINT) and a ``fid`` INT attribute. Each object is linked to its
 file (``links.GeoToolsLink``) and can be refreshed, filtered and written back.
+Write Back reads the evaluated mesh, as Export does, so an attribute made by
+Geometry Nodes is written by fid like one added to the mesh. Refresh keeps the
+attributes not written back yet (``keep_attributes``), mapped by fid.
 
 Data in another CRS than the project's is reprojected into it with the bundled
 pyproj (``crs_match.reproject``) before the project offset is subtracted, all
@@ -28,6 +31,8 @@ at a time (about 0.4 s per million elements; see the M8 design).
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -58,6 +63,7 @@ from .ui import wrapped
 log = logging.getLogger(__name__)
 
 DOMAINS = {Kind.POLYGONS: "FACE", Kind.LINES: "EDGE", Kind.POINTS: "POINT"}
+LAYER_NOUNS = {Kind.POLYGONS: "polygon", Kind.LINES: "line", Kind.POINTS: "point"}
 KIND_SUFFIX = {Kind.POLYGONS: "", Kind.LINES: ".lines", Kind.POINTS: ".points"}
 FID = vmesh.FID
 
@@ -571,6 +577,99 @@ def built_digests(built: Built) -> np.ndarray:
     )
 
 
+def domain_name(domain: str) -> str:
+    """Blender's UI name of an attribute domain: ``FACE`` -> ``Face``."""
+    items = bpy.types.Attribute.bl_rna.properties["domain"].enum_items
+    return items[domain].name if domain in items else domain.title()
+
+
+def user_attributes(mesh: bpy.types.Mesh) -> list[bpy.types.Attribute]:
+    """Attributes that could be columns: a column type, not fid and not Blender's own."""
+    return [
+        a
+        for a in mesh.attributes
+        if a.data_type in vmesh.COLUMN_TYPES
+        and a.name != FID
+        and not a.name.startswith(".")
+        and not a.is_internal
+        and not a.is_required
+        and a.name not in RESERVED
+    ]
+
+
+NO_VALUE = {ColumnType.FLOAT: np.nan, ColumnType.INT: 0, ColumnType.BOOL: False}
+"""The value a kept attribute gets on a feature it had no value for (as a null imports)."""
+
+
+@dataclass(slots=True)
+class Kept:
+    names: list[str] = field(default_factory=list)
+    """Attributes carried over to the new mesh."""
+    dropped: list[str] = field(default_factory=list)
+    """Why other attributes not in the file were not, one line each."""
+
+
+def keep_attributes(old: bpy.types.Mesh, built: Built, kind: Kind, file_columns: set[str]) -> Kept:
+    """Carry attributes that exist only in Blender from ``old`` onto ``built.mesh``.
+
+    They are the attributes not written back yet: not columns of the file
+    (``file_columns``, the last sync's, nor ``built.names``) and not fid or
+    Blender's own. Those on the link's domain are mapped by fid, one value per
+    feature as Write Back takes it; features new in the file get the no-value
+    default (NaN, 0, False, ""). Others are dropped and named in ``dropped``.
+    """
+    domain = DOMAINS[kind]
+    out = Kept()
+    candidates = [
+        a for a in user_attributes(old) if a.name not in file_columns and a.name not in built.names
+    ]
+    if not candidates:
+        return out
+    fid = _read_attr(old, FID, domain)
+    keep = []
+    for attr in candidates:
+        if attr.domain != domain:
+            out.dropped.append(
+                f"{attr.name} (on {domain_name(attr.domain)}; {LAYER_NOUNS[kind]} layers keep "
+                f"{domain_name(domain)} attributes)"
+            )
+        elif fid is None:
+            out.dropped.append(f"{attr.name} (the mesh has no {FID} to match features by)")
+        else:
+            keep.append(attr.name)
+    if not keep:
+        return out
+    assert fid is not None
+    old_fids, first = np.unique(np.asarray(fid[1], dtype=np.int64), return_index=True)
+    new_fids = built.fids[built.arrays.element_feature].astype(np.int64)
+    if len(old_fids):
+        at = np.minimum(np.searchsorted(old_fids, new_fids), len(old_fids) - 1)
+        found = old_fids[at] == new_fids
+        source = first[at]
+    else:
+        found = np.zeros(len(new_fids), dtype=bool)
+        source = np.zeros(len(new_fids), dtype=np.int64)
+    for name in keep:
+        read = _read_attr(old, name, domain)
+        assert read is not None
+        ctype, values = read
+        attr = built.mesh.attributes.new(name, vmesh.BLENDER_TYPES[ctype], domain)
+        if ctype is ColumnType.STRING:
+            per_feature = {int(i): values[int(i)] for i in first}  # type: ignore[index]
+            data = attr.data
+            for item, i, ok in zip(data, source.tolist(), found.tolist(), strict=True):
+                if ok:
+                    item.value = per_feature[i]  # foreach_set refuses STRING attributes
+        else:
+            old_values = np.asarray(values)
+            per_element = np.full(len(new_fids), NO_VALUE[ctype], dtype=old_values.dtype)
+            per_element[found] = old_values[source[found]]
+            attr.data.foreach_set("value", per_element)
+        out.names.append(name)
+    out.names.sort()
+    return out
+
+
 def refresh_vectors(obj: bpy.types.Object) -> RefreshResult:
     """The refresher for GEOJSON and GPKG links (``links.REFRESHERS``)."""
     link = obj.geotools_link
@@ -613,12 +712,25 @@ def refresh_vectors(obj: bpy.types.Object) -> RefreshResult:
     except ValueError as ex:
         raise RefreshError(str(ex)) from None
     added, removed, changed = diff(old_fids, old_digests, built.fids, built_digests(built))
+    kept = Kept()
+    if isinstance(obj.data, bpy.types.Mesh):
+        try:
+            kept = keep_attributes(obj.data, built, options.kind, set(options.columns))
+        except Exception:
+            bpy.data.meshes.remove(built.mesh)
+            raise
+        if kept.names:
+            note = f"Kept attributes not in the file: {', '.join(kept.names)}."
+            message = f"{message} {note}" if message else note
     links.replace_mesh(obj, built.mesh)
     link.crs = crs_match.to_text(crs)
     link.fid_field = data.fid_field
     options.columns = built.names
     link.options = options.to_text()
-    return RefreshResult(added, removed, changed, message)
+    warnings = ()
+    if kept.dropped:
+        warnings = (f"{obj.name}: not kept: {'; '.join(kept.dropped)}",)
+    return RefreshResult(added, removed, changed, message, warnings)
 
 
 def _reprojection_message(report: crs_match.ReprojectionReport, stored: object) -> str:
@@ -637,22 +749,91 @@ def _reprojection_message(report: crs_match.ReprojectionReport, stored: object) 
 # --- write-back ------------------------------------------------------------------------
 
 
-def writable_attributes(obj: bpy.types.Object) -> list[str]:
-    """Attributes on the link's domain that can be written back (not fid or Blender's own)."""
-    if not isinstance(obj.data, bpy.types.Mesh):
-        return []
-    domain = DOMAINS[VectorOptions.from_text(obj.geotools_link.options).kind]
-    return sorted(
-        a.name
-        for a in obj.data.attributes
-        if a.domain == domain
-        and a.data_type in vmesh.COLUMN_TYPES
-        and a.name != FID
-        and not a.name.startswith(".")
-        and not a.is_internal
-        and not a.is_required
-        and a.name not in RESERVED
-    )
+@contextmanager
+def evaluated_mesh(
+    obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph | None = None
+) -> Iterator[bpy.types.Mesh]:
+    """``obj``'s mesh with its modifiers applied (Geometry Nodes attributes included).
+
+    The mesh is freed (``to_mesh_clear``) on leaving the block.
+    """
+    if depsgraph is None:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        yield mesh
+    finally:
+        evaluated.to_mesh_clear()
+
+
+@dataclass(frozen=True, slots=True)
+class WriteBackChoices:
+    """What Write Back can offer for an object, read from its evaluated mesh."""
+
+    names: list[str]
+    """Attributes on the link's domain, sorted."""
+    hint: str = ""
+    """Column-type attributes on other domains, e.g. ``level is on Point; polygon
+    layers write Face attributes``; empty if there are none."""
+    problem: str = ""
+    """Why nothing can be written back (the evaluated mesh lost ``fid``); empty if fine."""
+
+
+def _choices(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> WriteBackChoices:
+    kind = VectorOptions.from_text(obj.geotools_link.options).kind
+    domain = DOMAINS[kind]
+    names: list[str] = []
+    elsewhere: dict[str, list[str]] = {}
+    for attr in user_attributes(mesh):
+        if attr.domain == domain:
+            names.append(attr.name)
+        else:
+            elsewhere.setdefault(attr.domain, []).append(attr.name)
+    hint = ""
+    if elsewhere:
+        parts = [
+            f"{', '.join(sorted(found))} {'is' if len(found) == 1 else 'are'} on "
+            f"{domain_name(where)}"
+            for where, found in sorted(elsewhere.items())
+        ]
+        hint = (
+            f"{', '.join(parts)}; {LAYER_NOUNS[kind]} layers write {domain_name(domain)} attributes"
+        )
+    problem = ""
+    fid = mesh.attributes.get(FID)
+    if fid is None or fid.domain != domain or fid.data_type != "INT":
+        problem = (
+            f"{obj.name} has no {domain_name(domain)} attribute {FID} after its modifiers, so "
+            f"values cannot be matched to features. Keep {FID} in the Geometry Nodes tree "
+            f"(or turn the modifier off) to write back"
+        )
+    return WriteBackChoices(sorted(names), hint, problem)
+
+
+def write_back_choices(
+    obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph | None = None
+) -> WriteBackChoices:
+    """The attributes Write Back offers for ``obj``, from its evaluated mesh."""
+    if obj.type != "MESH":
+        return WriteBackChoices([])
+    with evaluated_mesh(obj, depsgraph) as mesh:
+        return _choices(obj, mesh)
+
+
+def writable_attributes(
+    obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph | None = None
+) -> list[str]:
+    """Attributes on the link's domain that can be written back (not fid or Blender's own).
+
+    Read from the evaluated mesh, so attributes made by Geometry Nodes count.
+    """
+    return write_back_choices(obj, depsgraph).names
+
+
+def _nothing_to_write(obj: bpy.types.Object, choices: WriteBackChoices) -> str:
+    text = f"{obj.name} has no attributes to write back"
+    return f"{text}: {choices.hint}" if choices.hint else text
 
 
 @dataclass(slots=True)
@@ -696,37 +877,49 @@ def feature_values(
 def write_back(obj: bpy.types.Object, names: list[str]) -> WriteBack:
     """Write the attributes ``names`` of ``obj`` back to its file by fid.
 
-    Refused (ValueError) if the file changed since the last sync. Geometry is
-    never written.
+    The values are read from the evaluated mesh (modifiers applied, as Export
+    reads it), so attributes made by Geometry Nodes can be written back; they
+    are grouped by its ``fid``, so a modifier may change the topology but must
+    keep ``fid``. Refused (ValueError) if the file changed since the last sync.
+    Geometry is never written.
     """
     link = obj.geotools_link
     if link.kind not in {"GPKG", "GEOJSON"}:
         raise ValueError("Write-back works for GeoPackage and GeoJSON links")
     if obj.mode == "EDIT":
         raise ValueError(f"{obj.name} is in Edit Mode; leave it to write back")
-    if not names:
-        raise ValueError("Choose the attributes to write back")
     path = links.link_path(link)
-    state, _current = fingerprint.check(path, Fingerprint.from_text(link.fingerprint))
-    if state is FileState.MISSING:
-        raise ValueError(f"{path.name} is missing")
-    if state is FileState.CHANGED:
-        links.set_status(link, "CHANGED", "The file changed on disk")
-        raise ValueError(f"{path.name} changed since the last sync; Refresh first, then write back")
     options = VectorOptions.from_text(link.options)
     domain = DOMAINS[options.kind]
-    mesh = obj.data
-    allowed = set(writable_attributes(obj))
-    fids = None
-    columns: dict[str, tuple[ColumnType, list[object]]] = {}
-    inconsistent = 0
-    for name in names:
-        if name not in allowed:
-            raise ValueError(f"{name!r} is not an attribute that can be written back")
-        ctype, f, values, bad = feature_values(mesh, domain, name)
-        fids = f
-        inconsistent = max(inconsistent, bad)
-        columns[options.columns.get(name, name)] = (ctype, values)
+    with evaluated_mesh(obj) as mesh:
+        choices = _choices(obj, mesh)
+        if not names:
+            if not choices.names:
+                raise ValueError(_nothing_to_write(obj, choices))
+            detail = f". Not listed: {choices.hint}" if choices.hint else ""
+            raise ValueError(f"Choose the attributes to write back{detail}")
+        for name in names:
+            if name not in choices.names:
+                detail = f": {choices.hint}" if choices.hint else ""
+                raise ValueError(f"{name!r} is not an attribute that can be written back{detail}")
+        if choices.problem:
+            raise ValueError(choices.problem)
+        state, _current = fingerprint.check(path, Fingerprint.from_text(link.fingerprint))
+        if state is FileState.MISSING:
+            raise ValueError(f"{path.name} is missing")
+        if state is FileState.CHANGED:
+            links.set_status(link, "CHANGED", "The file changed on disk")
+            raise ValueError(
+                f"{path.name} changed since the last sync; Refresh first, then write back"
+            )
+        fids = None
+        columns: dict[str, tuple[ColumnType, list[object]]] = {}
+        inconsistent = 0
+        for name in names:
+            ctype, f, values, bad = feature_values(mesh, domain, name)
+            fids = f
+            inconsistent = max(inconsistent, bad)
+            columns[options.columns.get(name, name)] = (ctype, values)
     assert fids is not None
     if link.kind == "GPKG":
         updated, missing, added = gpkg.update_attributes(path, link.layer, fids, columns)
@@ -1157,6 +1350,11 @@ class GEOTOOLS_OT_link_write_back(bpy.types.Operator):
         description="The object's attributes, each ticked to be written back",
         options={"SKIP_SAVE"},
     )
+    hint: StringProperty(
+        name="Other Domains",
+        description="Attributes on another domain than the layer's, which are not written",
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -1169,20 +1367,28 @@ class GEOTOOLS_OT_link_write_back(bpy.types.Operator):
             return {"CANCELLED"}
         self.name = obj.name
         self.items.clear()
+        # Evaluating here is fine: an operator, not a panel draw.
+        choices = write_back_choices(obj, context.evaluated_depsgraph_get())
+        if choices.problem:
+            self.report({"ERROR"}, choices.problem)
+            return {"CANCELLED"}
+        if not choices.names:
+            self.report({"ERROR"}, _nothing_to_write(obj, choices))
+            return {"CANCELLED"}
         chosen = {c.strip() for c in self.columns.split(",") if c.strip()}
-        for attr in writable_attributes(obj):
+        for attr in choices.names:
             item = self.items.add()
             item.name = attr
             item.write = attr in chosen
-        if not len(self.items):
-            self.report({"ERROR"}, f"{obj.name} has no attributes to write back")
-            return {"CANCELLED"}
+        self.hint = choices.hint
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context: bpy.types.Context) -> None:
         col = self.layout.column(align=True)
         for item in self.items:
             col.prop(item, "write", text=item.name)
+        if self.hint:
+            wrapped(self.layout, context, f"Not written: {self.hint}", "INFO", max_lines=4)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = links.target_object(context, self.name)

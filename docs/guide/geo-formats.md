@@ -78,6 +78,8 @@ For the selected link:
 - **Refresh** reads the file again and replaces only the mesh data. Modifiers,
   materials, transform and parent stay, so a draping modifier re-drapes the
   new geometry. The report lists features added, removed and changed by fid.
+  Attributes you added that are not in the file yet are kept, matched by fid
+  (see [Add an attribute](#add-an-attribute)).
   It is refused outside Object Mode, while a render or bake runs, and when an
   orthophoto's image has unsaved edits, which a reload would discard.
 - **Auto** refreshes by itself: GeoTools checks the file every 2 seconds. In
@@ -85,15 +87,48 @@ For the selected link:
 - **Filters** changes the import filters and refreshes.
 - **Write Back** writes the attributes you tick back to the file: a GeoPackage
   by `UPDATE` on each feature's fid (only those columns), a GeoJSON by
-  rewriting it, keeping members GeoTools does not know. Geometry is never
-  written back. It is refused if the file changed since the last sync; refresh
-  first.
+  rewriting it, keeping members GeoTools does not know. Values are read with
+  modifiers applied, as Export reads them, so an attribute made by Geometry
+  Nodes can be written back too. Geometry is never written back. It is
+  refused if the file changed since the last sync; refresh first.
 - **Export** writes the object to a new file (below).
 
 The button beside the list (**Check Linked Files**) checks every link against
 its file. Links are also checked when you open the `.blend`.
 
 Edit geometry in QGIS, not in Blender: Refresh picks up the change.
+
+#### Add an attribute
+
+A new column starts as a Blender attribute on the domain of the layer's
+features: **Face** for polygons, **Edge** for lines, **Point** for points.
+
+1. Select the object. In **Object Data Properties > Attributes**, press **+**,
+   give the **Name**, set **Domain** (it starts at **Point**) and
+   **Data Type** (**Float**, **Integer** or **Boolean**), and confirm.
+2. Set the values in Edit Mode: with the attribute active in the list,
+   select a feature's faces (or edges, or points) and use
+   **Mesh > Set Attribute**. Give every face of a feature the
+   same value: GeoTools writes one value per feature, the first it finds, and
+   the report counts the features whose faces disagree.
+3. Or compute the attribute with Geometry Nodes: a **Store Named Attribute**
+   node on the **Face** domain (for polygons) in a modifier, such as each
+   feature's area or a height sampled from terrain. Keep the `fid` attribute
+   in the tree's output.
+4. Press **Write Back** and tick the attribute. A GeoPackage gets a new
+   column; a GeoJSON a new property on each feature. Or press **Export** to
+   write a new file with every attribute, the new one included.
+
+An attribute on the wrong domain is not listed; **Write Back** names it and
+the domain it needs. Blender cannot type text into a **String** attribute
+(**Set Attribute** takes numbers and booleans, and Geometry Nodes cannot store
+strings), so use numbers; text set by a script is written like any other
+attribute.
+
+Until you write it back, **Refresh** (and **Auto**) keeps the attribute,
+matched by fid. A feature that is new in the file gets no value: empty for a
+float, 0, off or empty text. Attributes on another domain are not kept, and
+the report names them.
 
 ### Export
 

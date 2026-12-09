@@ -385,6 +385,8 @@ def auto_refresh_tick() -> float:
         _failed.pop(obj.name, None)
         refreshed = True
         log.info("auto-refresh %s", result.summary(obj.name))
+        for warning in result.warnings:
+            log.warning("auto-refresh %s", warning)
     if refreshed:
         with contextlib.suppress(RuntimeError):  # no window context (e.g. background mode)
             bpy.ops.ed.undo_push(message="GeoTools Auto-Refresh")
